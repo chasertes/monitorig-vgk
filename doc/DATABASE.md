@@ -1,319 +1,282 @@
 # DATABASE.md
 # Структура базы данных
 
-**Статус:** проектирование  
-**Версия:** 0.2  
-**Модель хранения:** гибридная  
-**СУБД:** пока не зафиксирована
+**Статус:** начальная SQL-схема создана; запись событий приложением не реализована  
+**Версия документа:** 1.0  
+**Дата актуализации:** 2026-12-28  
+**СУБД:** PostgreSQL 16  
+**Источник фактической схемы:** `app/database/migrations/001_initial_schema.sql`
 
----
+> Документ описывает структуру, реально созданную SQL-миграцией. Наличие таблиц не означает, что ZIP/XML обработчик уже записывает в них данные.
 
-## 1. Назначение базы данных
+## 1. Назначение и границы
 
-База данных предназначена для хранения событий, прошедших проверку по `whitelist.txt`.
+База предназначена для хранения событий ВГК, допущенных бизнес-фильтром whitelist, и их измерений.
 
-Основные задачи:
+Согласованные правила:
+- события, совпавшие с whitelist, не записываются в БД;
+- для исключённых событий не создаются дочерние записи;
+- оригинальный XML допущенного события сохраняется в `events.raw_xml`;
+- медиафайлы и их метаданные отдельно в БД не сохраняются.
 
-- хранение информации о событиях;
-- поиск по государственным регистрационным номерам;
-- статистика по комплексам и дорогам;
-- анализ массы и габаритов транспортных средств;
-- анализ нагрузки на оси и группы осей;
-- сохранение оригинального XML для последующей обработки.
+В текущем коде реализованы подключение к PostgreSQL и применение миграций. Код импорта событий и заполнения таблиц отсутствует.
 
-**Важно:** события с ГРЗ из `whitelist.txt` в базу данных не записываются.
+## 2. Состав фактической схемы
 
-Это правило распространяется на все таблицы: для исключённых событий не создаются записи.
+Миграция `001_initial_schema.sql` создаёт четыре таблицы:
 
-В рамках текущей задачи отдельное хранение медиафайлов и их метаданных в БД не предусматривается.
+| Таблица | Назначение | Связь |
+|---|---|---|
+| `events` | Основные сведения о событии и оригинальный XML | Родительская |
+| `axis_measurements` | Повторяющиеся измерения осей `Thrust` | `event_id → events.id` |
+| `wheelbase_measurements` | Повторяющиеся измерения `WheelBase` | `event_id → events.id` |
+| `group_measurements` | Измерения группы осей | `event_id → events.id`, максимум одна строка на событие |
 
-## 2. Общая концепция
-
-Используется гибридная модель хранения.
-
-### 2.1. Структурированная часть
-
-Данные, необходимые для поиска, статистики и аналитики, хранятся в реляционных таблицах.
-
-Основные сведения о событии размещаются в таблице `events`.
-
-Повторяющиеся измерения могут храниться в дочерних таблицах, связанных с событием через `event_id`.
-
-### 2.2. Исходные данные
-
-Оригинальный XML сохраняется целиком в поле `raw_xml` основной записи события.
-
-Предпочтительный первоначальный вариант — хранение XML непосредственно в БД.
-
-Это позволит повторно извлекать информацию без необходимости повторно получать исходный ZIP.
-
-Исходный ZIP не является обязательным объектом постоянного хранения в БД.
-
-### 2.3. Медиафайлы
-
-Входной ZIP может содержать изображения, видео и другие материалы фиксации события.
-
-Однако в рамках текущей задачи:
-
-- медиафайлы не извлекаются для отдельного хранения;
-- отдельное файловое хранилище не создаётся;
-- таблица `event_media` не создаётся;
-- метаданные медиафайлов в БД не сохраняются.
-
-Упоминания `ExcessFactMedia` в `XML-STRUCTURE.MD` описывают структуру входного XML и не являются требованием к хранению файлов.
-
-## 3. Предварительная схема сущностей
+Миграционный runner дополнительно создаёт `schema_migrations`, если таблица отсутствует. Она не входит в SQL-файл `001_initial_schema.sql`.
 
 ```mermaid
 erDiagram
-    EVENTS ||--o{ AXIS_MEASUREMENTS : contains
-    EVENTS ||--o{ WHEELBASE_MEASUREMENTS : contains
-    EVENTS ||--o{ GROUP_MEASUREMENTS : contains
-
+    EVENTS ||--o{ AXIS_MEASUREMENTS : has
+    EVENTS ||--o{ WHEELBASE_MEASUREMENTS : has
+    EVENTS ||--o| GROUP_MEASUREMENTS : has
     EVENTS {
         bigint id PK
         text raw_xml
         text xml_path
         varchar xml_hash
-        varchar track_state_number
-        varchar rear_state_number
-        timestamp excess_fact_date
+        text track_state_number
+        text rear_state_number
+        timestamptz excess_fact_date
     }
-
     AXIS_MEASUREMENTS {
         bigint id PK
         bigint event_id FK
         integer axis_number
         integer group_number
     }
-
     WHEELBASE_MEASUREMENTS {
         bigint id PK
         bigint event_id FK
         integer wheelbase_number
     }
-
     GROUP_MEASUREMENTS {
         bigint id PK
-        bigint event_id FK
+        bigint event_id FK_UQ
         integer group_number
     }
 ```
 
-Схема логическая. Она не является готовой SQL-миграцией.
+## 3. Таблица `events`
 
-Наличие таблицы `group_measurements` и её окончательная структура требуют подтверждения фактической кратности `GroupMeasurements` в XML.
+Одна строка предназначена для одного допущенного события.
 
-## 4. Таблица `events`
+### 3.1. Идентификаторы и XML
 
-Центральная таблица событий.
+| Поле | SQL-тип | Назначение |
+|---|---|---|
+| `id` | BIGINT IDENTITY, PK | Идентификатор |
+| `raw_xml` | TEXT NOT NULL | Исходное содержимое XML |
+| `xml_path` | TEXT | Имя/путь XML внутри ZIP, если будет заполнен обработчиком |
+| `xml_hash` | VARCHAR(64) | Поле для SHA-256 XML, если будет заполнено обработчиком |
+| `created_at` | TIMESTAMPTZ NOT NULL | Время создания, default `CURRENT_TIMESTAMP` |
 
-### 4.1. Служебные поля
+`xml_path` не является путём к постоянно хранящемуся файлу. Индекс `xml_hash` не уникальный; схема не запрещает повторную запись одного XML.
+
+### 3.2. Пункт контроля и оборудование
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `pvk_code` | TEXT | `PvkCode` |
+| `platform_id` | TEXT | `PlatformId` |
+| `equipment_name` | TEXT | `EquipmentName` |
+| `equipment_serial_number` | TEXT | `EquipmentSerialNumber` |
+| `place` | TEXT | `Place` |
+| `highway_name` | TEXT | `HighwayName` |
+| `highway_code` | TEXT | `HighwayCode` |
+| `latitude` | NUMERIC | `PvkCoordinates/Latitude` |
+| `longitude` | NUMERIC | `PvkCoordinates/Longitude` |
+
+### 3.3. Документы и сведения о нарушении
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `certificate_statement_such_measurement_number` | TEXT | `CertificateStatementSuchMeasurementNumber` |
+| `certificate_statement_such_measurement_date` | TEXT | `CertificateStatementSuchMeasurementDate` |
+| `certificate_statement_such_measurement_registration_number` | TEXT | `CertificateStatementSuchMeasurementRegistrationNumber` |
+| `checking_doc_number` | TEXT | `CheckingDocNumber` |
+| `checking_certificate_date` | TEXT | `CheckingCertificateDate` |
+| `checking_valid` | TEXT | `CheckingValid` |
+| `violation_title` | TEXT | `ViolationTitle` |
+| `id_betamount` | TEXT | `IDBetamount` |
+| `excess_fact_date` | TIMESTAMPTZ | `ExcessFactDate` |
+
+Три даты документов имеют тип TEXT в текущей миграции. Дата события `ExcessFactDate` имеет тип TIMESTAMPTZ.
+
+### 3.4. Транспортное средство
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `track_state_number` | TEXT | `TrackStateNumber` |
+| `rear_state_number` | TEXT | `RearStateNumber` |
+| `track_category` | TEXT | `TrackCategory` |
+| `track_type` | TEXT | `TrackType` |
+| `track_axes` | INTEGER | `TrackAxes` |
+
+Оба ГРЗ хранятся отдельно как текст.
+
+### 3.5. Общая масса и признаки
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `track_gross_weight` | NUMERIC | `TrackGrossWeight` |
+| `measured_track_gross_weight` | NUMERIC | `MeasuredTrackGrossWeight` |
+| `norm_gross_weight` | NUMERIC | `NormGrossWeight` |
+| `weight_sign` | BOOLEAN | `WeightSign` |
+| `thrust_sign` | BOOLEAN | `ThrustSign` |
+
+### 3.6. Скорость
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `speed` | NUMERIC | `Speed` |
+
+### 3.7. Габариты
+
+| Показатель | Поля SQL | XML-элементы |
+|---|---|---|
+| Длина | `length_sign BOOLEAN`, `track_length NUMERIC`, `norm_length NUMERIC`, `difference_track_norm_length NUMERIC`, `measured_track_length NUMERIC` | `LengthSign`, `TrackLength`, `NormLength`, `DifferenceTrackNormLength`, `MeasuredTrackLength` |
+| Ширина | `width_sign BOOLEAN`, `track_width NUMERIC`, `norm_width NUMERIC`, `difference_track_norm_width NUMERIC`, `measured_track_width NUMERIC` | `WidthSign`, `TrackWidth`, `NormWidth`, `DifferenceTrackNormWidth`, `MeasuredTrackWidth` |
+| Высота | `height_sign BOOLEAN`, `track_height NUMERIC`, `norm_height NUMERIC`, `difference_track_norm_height NUMERIC`, `measured_track_height NUMERIC` | `HeightSign`, `TrackWHeight`, `NormHeight`, `DifferenceTrackNormHeight`, `MeasuredTrackHeight` |
+
+Имя XML-элемента `TrackWHeight` сохранено без исправления; в БД ему соответствует `track_height`.
+
+## 4. Таблица `axis_measurements`
+
+Одна строка соответствует одному XML-элементу `TrackBaseMeasurements/Thrust`.
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `id` | BIGINT IDENTITY, PK | — |
+| `event_id` | BIGINT NOT NULL, FK | — |
+| `axis_number` | INTEGER | `AxisNumber` |
+| `group_number` | INTEGER | `GroupNumber` |
+| `norm_thrust` | NUMERIC | `NormThrust` |
+| `track_thrust` | NUMERIC | `TrackThrust` |
+| `measured_thrust` | NUMERIC | `MeasuredThrust` |
+| `difference_norm_track_thrust` | NUMERIC | `DifferenceNormTrackThrust` |
+| `track_wheels` | TEXT | `TrackWheels` |
+| `track_wheels_ex` | TEXT | `TrackWheelsEx` |
+
+Внешний ключ ссылается на `events(id)` с `ON DELETE CASCADE`. Для `event_id` создан индекс.
+
+## 5. Таблица `wheelbase_measurements`
+
+Одна строка соответствует одному XML-элементу `WheelBaseMeasurements/WheelBase`.
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `id` | BIGINT IDENTITY, PK | — |
+| `event_id` | BIGINT NOT NULL, FK | — |
+| `wheelbase_number` | INTEGER | `WheelBaseNumber` |
+| `track_wheel_base` | NUMERIC | `TrackWheelBase` |
+| `norm_wheel_base` | TEXT | `NormWheelBase` |
+| `measured_wheel_base` | NUMERIC | `MeasuredWheelBase` |
+
+`NormWheelBase` имеет тип TEXT, поскольку в примере встречается диапазон `130-180`. Внешний ключ использует `ON DELETE CASCADE`; для `event_id` создан индекс.
+
+## 6. Таблица `group_measurements`
+
+Текущая миграция допускает не более одной записи этой таблицы на одно событие: `event_id` имеет ограничение UNIQUE.
+
+| Поле | SQL-тип | XML-элемент |
+|---|---|---|
+| `id` | BIGINT IDENTITY, PK | — |
+| `event_id` | BIGINT NOT NULL, FK UNIQUE | — |
+| `group_number` | INTEGER | `GroupNumber` |
+| `group_wheels_ex` | TEXT | `GroupWheelsEx` |
+| `group_axis_num` | INTEGER | `GroupAxisNum` |
+| `group_axis_intervals` | TEXT | `GroupAxisIntervals` |
+| `load_group_fact` | NUMERIC | `LoadGroupFact` |
+| `measured_load_group_fact` | NUMERIC | `MeasuredLoadGroupFact` |
+| `load_group_norm` | NUMERIC | `LoadGroupNorm` |
+
+Внешний ключ использует `ON DELETE CASCADE`. В единственном XML-примере присутствует один блок `GroupMeasurements`, но это не доказывает, что формат никогда не допускает несколько блоков. Ограничение UNIQUE — текущее решение схемы, которое следует пересмотреть при появлении иных подтверждённых примеров.
+
+## 7. Индексы и ограничения
+
+Миграция создаёт индексы:
+- `idx_events_excess_fact_date`;
+- `idx_events_track_state_number`;
+- `idx_events_rear_state_number`;
+- `idx_events_pvk_code`;
+- `idx_events_highway_code`;
+- `idx_events_xml_hash`;
+- `idx_axis_measurements_event_id`;
+- `idx_wheelbase_measurements_event_id`;
+- `idx_group_measurements_event_id`.
+
+Индексы `xml_hash` и ГРЗ не уникальные. Дочерние таблицы имеют внешние ключи с каскадным удалением. Дополнительные CHECK-ограничения, уникальность хеша и ограничения диапазонов миграцией не заданы.
+
+## 8. Служебная таблица `schema_migrations`
+
+Создаётся миграционным runner при первом запуске:
 
 | Поле | Тип | Назначение |
 |---|---|---|
-| `id` | BIGINT | Первичный ключ |
-| `raw_xml` | TEXT | Оригинальный XML без изменения содержимого |
-| `xml_path` | TEXT | Путь XML внутри ZIP |
-| `xml_hash` | VARCHAR(64) | SHA-256 XML |
-| `created_at` | TIMESTAMP | Время записи в БД |
+| `version` | VARCHAR(100), PK | Версия миграции (имя без расширения) |
+| `description` | TEXT NOT NULL | Описание миграции |
+| `applied_at` | TIMESTAMPTZ NOT NULL | Время применения |
 
-Назначение `xml_path` — сохранить путь XML внутри исходного архива для идентификации исходного элемента. После обработки исходный ZIP удаляется, поэтому этот путь сам по себе не является путём к постоянно хранящемуся файлу.
+Runner сортирует SQL-файлы по имени. Имя должно соответствовать `NNN_name.sql`. Каждая миграция выполняется в отдельной транзакции. Перед выполнением используется session-level advisory lock `(742891, 1)`. Проверка выполненных миграций ведётся по версии; checksum уже применённых файлов не проверяется.
 
-### 4.2. Информация о комплексе и событии
+## 9. Подключение и запуск миграций
 
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `pvk_code` | `PvkCode` | VARCHAR |
-| `platform_id` | `PlatformId` | VARCHAR |
-| `equipment_name` | `EquipmentName` | TEXT |
-| `equipment_serial_number` | `EquipmentSerialNumber` | VARCHAR |
-| `place` | `Place` | TEXT |
-| `highway_name` | `HighwayName` | TEXT |
-| `highway_code` | `HighwayCode` | VARCHAR |
-| `latitude` | `PvkCoordinates/Latitude` | NUMERIC |
-| `longitude` | `PvkCoordinates/Longitude` | NUMERIC |
-| `certificate_statement_such_measurement_number` | `CertificateStatementSuchMeasurementNumber` | TEXT |
-| `certificate_statement_such_measurement_date` | `CertificateStatementSuchMeasurementDate` | TEXT |
-| `certificate_statement_such_measurement_registration_number` | `CertificateStatementSuchMeasurementRegistrationNumber` | TEXT |
-| `checking_doc_number` | `CheckingDocNumber` | TEXT |
-| `checking_certificate_date` | `CheckingCertificateDate` | TEXT |
-| `checking_valid` | `CheckingValid` | TEXT |
-| `violation_title` | `ViolationTitle` | TEXT |
-| `id_betamount` | `IDBetamount` | VARCHAR |
-| `excess_fact_date` | `ExcessFactDate` | TIMESTAMP |
+Фабрика соединений: `app/config/database.php`. Обязательные переменные окружения: `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASS`.
 
-Поля дат документов пока указаны как `TEXT`, поскольку точный формат и семантика отдельных значений требуют дополнительной проверки. После изучения реальных XML и согласования правил преобразования типы могут быть уточнены.
+Проверка подключения:
 
-### 4.3. Транспортное средство
+```bash
+docker compose exec app php /var/www/html/bin/db-check.php
+```
 
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `track_state_number` | `TrackStateNumber` | VARCHAR |
-| `rear_state_number` | `RearStateNumber` | VARCHAR |
-| `track_category` | `TrackCategory` | VARCHAR |
-| `track_type` | `TrackType` | VARCHAR |
-| `track_axes` | `TrackAxes` | INTEGER |
+Запуск миграций:
 
-ГРЗ хранятся как текстовые значения.
+```bash
+docker compose exec app php /var/www/html/bin/migrate.php
+```
 
-Оба номера сохраняются независимо друг от друга.
+Это ручные CLI-команды. Автоматическое применение миграций при старте контейнера в текущем `docker-compose.yml` не настроено.
 
-### 4.4. Общие весовые показатели
+## 10. Что ещё не реализовано
 
-Предварительный перечень:
+- PHP-код вставки записи в `events`;
+- разбор XML в поля БД;
+- транзакционная запись дочерних измерений;
+- проверка whitelist до вставки;
+- дедупликация событий;
+- уникальный ключ для защиты от повторной записи;
+- чтение и отображение событий;
+- хранение состояния ZIP-процесса;
+- отдельное файловое или медиа-хранилище.
 
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `track_gross_weight` | `TrackGrossWeight` | NUMERIC |
-| `measured_track_gross_weight` | `MeasuredTrackGrossWeight` | NUMERIC |
-| `norm_gross_weight` | `NormGrossWeight` | NUMERIC |
-| `weight_sign` | `WeightSign` | BOOLEAN |
-| `thrust_sign` | `ThrustSign` | BOOLEAN |
+## 11. Правила преобразования данных
 
-Названия XML-полей предварительные и требуют проверки по реальным документам.
+1. Отсутствующее/пустое значение XML должно отличаться от числового нуля.
+2. ГРЗ и потенциально нечисловые идентификаторы хранятся как текст.
+3. `NormWheelBase` хранится как TEXT из-за возможного диапазона.
+4. Оригинальный XML допущенного события сохраняется в `raw_xml`.
+5. Даты документов пока хранятся как TEXT; `ExcessFactDate` — TIMESTAMPTZ.
+6. Все дочерние записи связываются через `event_id`.
+7. Исключённые по whitelist события не должны создавать записи ни в одной таблице.
+8. Медиафайлы и их метаданные не добавляются в текущую схему.
 
-### 4.5. Скорость
+## 12. Открытые вопросы схемы
 
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `speed` | `Speed` | NUMERIC |
+- Нужен ли уникальный индекс для `xml_hash` или иной ключ идемпотентности?
+- Должна ли `group_measurements` поддерживать несколько записей на событие?
+- Какие точность и единицы измерения следует зафиксировать для NUMERIC?
+- Нужно ли хранить исходные строки дат документов отдельно от нормализованных дат?
+- Какие дополнительные ограничения и индексы оправданы реальными запросами?
+- Как связать состояние обработки ZIP с записью события, не создавая записей для исключённых событий?
 
-Единица измерения должна быть подтверждена по XML-документации.
-
-### 4.6. Габаритные показатели
-
-**Длина**
-
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `length_sign` | `LengthSign` | BOOLEAN |
-| `track_length` | `TrackLength` | NUMERIC |
-| `norm_length` | `NormLength` | NUMERIC |
-| `difference_track_norm_length` | `DifferenceTrackNormLength` | NUMERIC |
-| `measured_track_length` | `MeasuredTrackLength` | NUMERIC |
-
-**Ширина**
-
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `width_sign` | `WidthSign` | BOOLEAN |
-| `track_width` | `TrackWidth` | NUMERIC |
-| `norm_width` | `NormWidth` | NUMERIC |
-| `difference_track_norm_width` | `DifferenceTrackNormWidth` | NUMERIC |
-| `measured_track_width` | `MeasuredTrackWidth` | NUMERIC |
-
-**Высота**
-
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `height_sign` | `HeightSign` | BOOLEAN |
-| `track_height` | `TrackWHeight` | NUMERIC |
-| `norm_height` | `NormHeight` | NUMERIC |
-| `difference_track_norm_height` | `DifferenceTrackNormHeight` | NUMERIC |
-| `measured_track_height` | `MeasuredTrackHeight` | NUMERIC |
-
-`TrackWHeight` сохранено именно под таким именем, поскольку оно указано в описании исходного XML. Не следует самостоятельно исправлять название XML-элемента.
-
-Все числовые поля и названия XML-элементов необходимо проверить на реальных документах.
-
-## 5. Таблица `axis_measurements`
-
-Хранит повторяющиеся измерения осей из `TrackBaseMeasurements/Thrust`.
-
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `id` | — | BIGINT |
-| `event_id` | — | BIGINT FK |
-| `axis_number` | `AxisNumber` | INTEGER |
-| `group_number` | `GroupNumber` | INTEGER |
-| `norm_thrust` | `NormThrust` | NUMERIC |
-| `track_thrust` | `TrackThrust` | NUMERIC |
-| `measured_thrust` | `MeasuredThrust` | NUMERIC |
-| `difference_norm_track_thrust` | `DifferenceNormTrackThrust` | NUMERIC |
-| `track_wheels` | `TrackWheels` | TEXT |
-| `track_wheels_ex` | `TrackWheelsEx` | TEXT |
-
-Каждый повторяющийся элемент `Thrust` создаёт отдельную запись.
-
-## 6. Таблица `wheelbase_measurements`
-
-Источник: `WheelBaseMeasurements/WheelBase`.
-
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `id` | — | BIGINT |
-| `event_id` | — | BIGINT FK |
-| `wheelbase_number` | `WheelBaseNumber` | INTEGER |
-| `track_wheel_base` | `TrackWheelBase` | NUMERIC |
-| `norm_wheel_base` | `NormWheelBase` | TEXT |
-| `measured_wheel_base` | `MeasuredWheelBase` | NUMERIC |
-
-Каждый элемент `WheelBase` создаёт отдельную запись.
-
-**Важно:** `NormWheelBase` может содержать не одно числовое значение, а диапазон, например `130-180`. Поэтому на текущем этапе исходное значение сохраняется как `TEXT`.
-
-Правила разбора диапазонов и возможного выделения числовых границ пока не определены.
-
-## 7. Таблица `group_measurements`
-
-Предварительный источник: `GroupMeasurements`.
-
-| Поле БД | XML-поле | Тип |
-|---|---|---|
-| `id` | — | BIGINT |
-| `event_id` | — | BIGINT FK |
-| `group_number` | `GroupNumber` | INTEGER |
-| `group_wheels_ex` | `GroupWheelsEx` | TEXT |
-| `group_axis_num` | `GroupAxisNum` | INTEGER |
-| `group_axis_intervals` | `GroupAxisIntervals` | TEXT |
-| `load_group_fact` | `LoadGroupFact` | NUMERIC |
-| `measured_load_group_fact` | `MeasuredLoadGroupFact` | NUMERIC |
-| `load_group_norm` | `LoadGroupNorm` | NUMERIC |
-
-Предполагается, что данные группы осей могут быть представлены отдельной записью, связанной с событием.
-
-**Открытый вопрос:** в текущем описании XML `GroupMeasurements` представлен единичным блоком, а не явно повторяющимся элементом. Необходимо проверить фактическую кратность на дополнительных XML. До подтверждения схема этой таблицы считается предварительной.
-
-## 8. Правила хранения данных
-
-1. Все отсутствующие XML-значения хранятся как SQL `NULL`.
-2. Ноль является числовым значением и не заменяет отсутствие данных.
-3. ГРЗ хранятся как VARCHAR.
-4. Измерения хранятся как NUMERIC с точностью, определённой после изучения XML.
-5. Даты хранятся в подходящих типах после подтверждения формата, часового пояса и правил преобразования.
-6. Оригинальный XML допущенного события сохраняется без изменения.
-7. Повторяющиеся XML-элементы сохраняются отдельными строками, если их повторяемость подтверждена.
-8. Все дочерние записи связываются с событием через `event_id`.
-9. Для событий из whitelist записи в БД не создаются.
-10. Для исключённых событий не создаются записи в дочерних таблицах.
-11. Медиафайлы и их метаданные в рамках текущей задачи в БД не сохраняются.
-
-## 9. Индексы — предварительные рекомендации
-
-Предусмотреть индексы по следующим полям:
-
-- `events.excess_fact_date`;
-- `events.track_state_number`;
-- `events.rear_state_number`;
-- `events.pvk_code`;
-- `events.highway_code`;
-- `events.xml_hash`;
-- внешние ключи `event_id` дочерних таблиц.
-
-Окончательный набор индексов определяется после выбора СУБД, оценки объёма данных и сценариев запросов.
-
-## 10. Что требует подтверждения
-
-- Точные XML-пути для всех полей.
-- Полный перечень элементов `TrackBaseMeasurements`.
-- Точные названия полей общей массы.
-- Единицы измерения всех числовых показателей.
-- Точность числовых значений.
-- Формат и часовой пояс дат.
-- Семантика полей `CertificateStatementSuchMeasurementDate`, `CheckingCertificateDate` и `CheckingValid`.
-- СУБД и окончательные SQL-типы.
-- Фактическая кратность `GroupMeasurements`.
-- Способ интерпретации и хранения `NormWheelBase`.
-
-До проверки дополнительных XML-примеров эта схема считается предварительной.
+Изменения схемы следует оформлять новыми миграциями; уже применённую миграцию не следует редактировать на работающей базе.
