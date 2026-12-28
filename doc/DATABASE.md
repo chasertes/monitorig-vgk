@@ -168,7 +168,7 @@ erDiagram
 | `length_sign` | `LengthSign` | VARCHAR |
 | `track_length` | `TrackLength` | NUMERIC |
 | `norm_length` | `NormLength` | NUMERIC |
-| `difference_track_norm_length` | `DifferenceTrackNormLength` | NUMERIC |
+| `difference_track_norm_length` | `DifferenceTrackNormHeight` | NUMERIC |
 | `measured_track_length` | `MeasuredTrackLength` | NUMERIC |
 
 **Ширина**
