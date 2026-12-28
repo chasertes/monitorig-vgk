@@ -2,7 +2,7 @@
 # Структура базы данных
 
 **Статус:** проектирование  
-**Версия:** 0.1  
+**Версия:** 0.2  
 **Модель хранения:** гибридная  
 **СУБД:** пока не зафиксирована
 
@@ -15,32 +15,52 @@
 Основные задачи:
 
 - хранение информации о событиях;
-- поиск по государственным номерам;
+- поиск по государственным регистрационным номерам;
 - статистика по комплексам и дорогам;
 - анализ массы и габаритов транспортных средств;
 - анализ нагрузки на оси и группы осей;
-- хранение связей с медиафайлами;
 - сохранение оригинального XML для последующей обработки.
 
 **Важно:** события с ГРЗ из `whitelist.txt` в базу данных не записываются.
 
-Это правило распространяется на все таблицы, включая таблицы архивов и медиафайлов: для исключённых событий не создаются записи.
+Это правило распространяется на все таблицы: для исключённых событий не создаются записи.
+
+В рамках текущей задачи отдельное хранение медиафайлов и их метаданных в БД не предусматривается.
 
 ## 2. Общая концепция
 
 Используется гибридная модель хранения.
 
-### Структурированная часть
+### 2.1. Структурированная часть
 
 Данные, необходимые для поиска, статистики и аналитики, хранятся в реляционных таблицах.
 
-### Исходные данные
+Основные сведения о событии размещаются в таблице `events`.
 
-Оригинальный XML сохраняется целиком в поле `raw_xml` основной записи события либо в отдельном файловом хранилище с указанием пути в БД.
+Повторяющиеся измерения могут храниться в дочерних таблицах, связанных с событием через `event_id`.
 
-Предпочтительный первоначальный вариант — поле `raw_xml`.
+### 2.2. Исходные данные
+
+Оригинальный XML сохраняется целиком в поле `raw_xml` основной записи события.
+
+Предпочтительный первоначальный вариант — хранение XML непосредственно в БД.
 
 Это позволит повторно извлекать информацию без необходимости повторно получать исходный ZIP.
+
+Исходный ZIP не является обязательным объектом постоянного хранения в БД.
+
+### 2.3. Медиафайлы
+
+Входной ZIP может содержать изображения, видео и другие материалы фиксации события.
+
+Однако в рамках текущей задачи:
+
+- медиафайлы не извлекаются для отдельного хранения;
+- отдельное файловое хранилище не создаётся;
+- таблица `event_media` не создаётся;
+- метаданные медиафайлов в БД не сохраняются.
+
+Упоминания `ExcessFactMedia` в `XML-STRUCTURE.MD` описывают структуру входного XML и не являются требованием к хранению файлов.
 
 ## 3. Предварительная схема сущностей
 
@@ -49,7 +69,6 @@ erDiagram
     EVENTS ||--o{ AXIS_MEASUREMENTS : contains
     EVENTS ||--o{ WHEELBASE_MEASUREMENTS : contains
     EVENTS ||--o{ GROUP_MEASUREMENTS : contains
-    EVENTS ||--o{ EVENT_MEDIA : contains
 
     EVENTS {
         bigint id PK
@@ -79,16 +98,11 @@ erDiagram
         bigint event_id FK
         integer group_number
     }
-
-    EVENT_MEDIA {
-        bigint id PK
-        bigint event_id FK
-        text media_name
-        text storage_path
-    }
 ```
 
 Схема логическая. Она не является готовой SQL-миграцией.
+
+Наличие таблицы `group_measurements` и её окончательная структура требуют подтверждения фактической кратности `GroupMeasurements` в XML.
 
 ## 4. Таблица `events`
 
@@ -99,12 +113,14 @@ erDiagram
 | Поле | Тип | Назначение |
 |---|---|---|
 | `id` | BIGINT | Первичный ключ |
-| `raw_xml` | TEXT | Оригинальный XML |
+| `raw_xml` | TEXT | Оригинальный XML без изменения содержимого |
 | `xml_path` | TEXT | Путь XML внутри ZIP |
 | `xml_hash` | VARCHAR(64) | SHA-256 XML |
 | `created_at` | TIMESTAMP | Время записи в БД |
 
-### 4.2. Информация о комплексе
+Назначение `xml_path` — сохранить путь XML внутри исходного архива для идентификации исходного элемента. После обработки исходный ZIP удаляется, поэтому этот путь сам по себе не является путём к постоянно хранящемуся файлу.
+
+### 4.2. Информация о комплексе и событии
 
 | Поле БД | XML-поле | Тип |
 |---|---|---|
@@ -117,11 +133,17 @@ erDiagram
 | `highway_code` | `HighwayCode` | VARCHAR |
 | `latitude` | `PvkCoordinates/Latitude` | NUMERIC |
 | `longitude` | `PvkCoordinates/Longitude` | NUMERIC |
+| `certificate_statement_such_measurement_number` | `CertificateStatementSuchMeasurementNumber` | TEXT |
+| `certificate_statement_such_measurement_date` | `CertificateStatementSuchMeasurementDate` | TEXT |
+| `certificate_statement_such_measurement_registration_number` | `CertificateStatementSuchMeasurementRegistrationNumber` | TEXT |
+| `checking_doc_number` | `CheckingDocNumber` | TEXT |
+| `checking_certificate_date` | `CheckingCertificateDate` | TEXT |
+| `checking_valid` | `CheckingValid` | TEXT |
 | `violation_title` | `ViolationTitle` | TEXT |
 | `id_betamount` | `IDBetamount` | VARCHAR |
 | `excess_fact_date` | `ExcessFactDate` | TIMESTAMP |
 
-Названия XML-полей и их вложенность требуют сверки с оригинальной схемой XML.
+Поля дат документов пока указаны как `TEXT`, поскольку точный формат и семантика отдельных значений требуют дополнительной проверки. После изучения реальных XML и согласования правил преобразования типы могут быть уточнены.
 
 ### 4.3. Транспортное средство
 
@@ -146,10 +168,10 @@ erDiagram
 | `track_gross_weight` | `TrackGrossWeight` | NUMERIC |
 | `measured_track_gross_weight` | `MeasuredTrackGrossWeight` | NUMERIC |
 | `norm_gross_weight` | `NormGrossWeight` | NUMERIC |
-| `weight_sign` | `WeightSign` | VARCHAR |
-| `thrust_sign` | `ThrustSign` | VARCHAR |
+| `weight_sign` | `WeightSign` | BOOLEAN |
+| `thrust_sign` | `ThrustSign` | BOOLEAN |
 
-Названия XML-полей предварительные и требуют проверки.
+Названия XML-полей предварительные и требуют проверки по реальным документам.
 
 ### 4.5. Скорость
 
@@ -165,17 +187,17 @@ erDiagram
 
 | Поле БД | XML-поле | Тип |
 |---|---|---|
-| `length_sign` | `LengthSign` | VARCHAR |
+| `length_sign` | `LengthSign` | BOOLEAN |
 | `track_length` | `TrackLength` | NUMERIC |
 | `norm_length` | `NormLength` | NUMERIC |
-| `difference_track_norm_length` | `DifferenceTrackNormHeight` | NUMERIC |
+| `difference_track_norm_length` | `DifferenceTrackNormLength` | NUMERIC |
 | `measured_track_length` | `MeasuredTrackLength` | NUMERIC |
 
 **Ширина**
 
 | Поле БД | XML-поле | Тип |
 |---|---|---|
-| `width_sign` | `WidthSign` | VARCHAR |
+| `width_sign` | `WidthSign` | BOOLEAN |
 | `track_width` | `TrackWidth` | NUMERIC |
 | `norm_width` | `NormWidth` | NUMERIC |
 | `difference_track_norm_width` | `DifferenceTrackNormWidth` | NUMERIC |
@@ -185,11 +207,13 @@ erDiagram
 
 | Поле БД | XML-поле | Тип |
 |---|---|---|
-| `height_sign` | `HeightSign` | VARCHAR |
+| `height_sign` | `HeightSign` | BOOLEAN |
 | `track_height` | `TrackWHeight` | NUMERIC |
 | `norm_height` | `NormHeight` | NUMERIC |
-| `difference_norm_track_height` | `DifferenceNormTrackHeight` | NUMERIC |
+| `difference_track_norm_height` | `DifferenceTrackNormHeight` | NUMERIC |
 | `measured_track_height` | `MeasuredTrackHeight` | NUMERIC |
+
+`TrackWHeight` сохранено именно под таким именем, поскольку оно указано в описании исходного XML. Не следует самостоятельно исправлять название XML-элемента.
 
 Все числовые поля и названия XML-элементов необходимо проверить на реальных документах.
 
@@ -222,14 +246,18 @@ erDiagram
 | `event_id` | — | BIGINT FK |
 | `wheelbase_number` | `WheelBaseNumber` | INTEGER |
 | `track_wheel_base` | `TrackWheelBase` | NUMERIC |
-| `norm_wheel_base` | `NormWheelBase` | NUMERIC |
+| `norm_wheel_base` | `NormWheelBase` | TEXT |
 | `measured_wheel_base` | `MeasuredWheelBase` | NUMERIC |
 
 Каждый элемент `WheelBase` создаёт отдельную запись.
 
+**Важно:** `NormWheelBase` может содержать не одно числовое значение, а диапазон, например `130-180`. Поэтому на текущем этапе исходное значение сохраняется как `TEXT`.
+
+Правила разбора диапазонов и возможного выделения числовых границ пока не определены.
+
 ## 7. Таблица `group_measurements`
 
-Источник: `GroupMeasurements`.
+Предварительный источник: `GroupMeasurements`.
 
 | Поле БД | XML-поле | Тип |
 |---|---|---|
@@ -243,40 +271,25 @@ erDiagram
 | `measured_load_group_fact` | `MeasuredLoadGroupFact` | NUMERIC |
 | `load_group_norm` | `LoadGroupNorm` | NUMERIC |
 
-Каждая группа осей создаёт отдельную запись.
+Предполагается, что данные группы осей могут быть представлены отдельной записью, связанной с событием.
 
-## 8. Таблица `event_media`
+**Открытый вопрос:** в текущем описании XML `GroupMeasurements` представлен единичным блоком, а не явно повторяющимся элементом. Необходимо проверить фактическую кратность на дополнительных XML. До подтверждения схема этой таблицы считается предварительной.
 
-Хранит сведения о медиафайлах события.
-
-| Поле | Тип | Назначение |
-|---|---|---|
-| `id` | BIGINT | Первичный ключ |
-| `event_id` | BIGINT FK | Связь с событием |
-| `media_name` | TEXT | Имя медиафайла |
-| `media_extension` | VARCHAR | Расширение |
-| `media_type` | VARCHAR | Тип медиа |
-| `archive_path` | TEXT | Путь внутри ZIP |
-| `storage_path` | TEXT | Путь в файловом хранилище |
-| `file_size` | BIGINT | Размер |
-| `file_hash` | VARCHAR(64) | SHA-256 |
-
-Медиафайлы физически хранятся в файловой системе, а в БД — их метаданные и расположение.
-
-## 9. Правила хранения данных
+## 8. Правила хранения данных
 
 1. Все отсутствующие XML-значения хранятся как SQL `NULL`.
 2. Ноль является числовым значением и не заменяет отсутствие данных.
 3. ГРЗ хранятся как VARCHAR.
 4. Измерения хранятся как NUMERIC с точностью, определённой после изучения XML.
-5. Даты хранятся в типе TIMESTAMP с учётом установленного часового пояса.
-6. Оригинальный XML сохраняется без изменения.
-7. Повторяющиеся XML-элементы сохраняются отдельными строками.
+5. Даты хранятся в подходящих типах после подтверждения формата, часового пояса и правил преобразования.
+6. Оригинальный XML допущенного события сохраняется без изменения.
+7. Повторяющиеся XML-элементы сохраняются отдельными строками, если их повторяемость подтверждена.
 8. Все дочерние записи связываются с событием через `event_id`.
 9. Для событий из whitelist записи в БД не создаются.
 10. Для исключённых событий не создаются записи в дочерних таблицах.
+11. Медиафайлы и их метаданные в рамках текущей задачи в БД не сохраняются.
 
-## 10. Индексы — предварительные рекомендации
+## 9. Индексы — предварительные рекомендации
 
 Предусмотреть индексы по следующим полям:
 
@@ -288,9 +301,9 @@ erDiagram
 - `events.xml_hash`;
 - внешние ключи `event_id` дочерних таблиц.
 
-Окончательный набор индексов определяется после оценки объёма данных и сценариев запросов.
+Окончательный набор индексов определяется после выбора СУБД, оценки объёма данных и сценариев запросов.
 
-## 11. Что требует подтверждения
+## 10. Что требует подтверждения
 
 - Точные XML-пути для всех полей.
 - Полный перечень элементов `TrackBaseMeasurements`.
@@ -298,7 +311,9 @@ erDiagram
 - Единицы измерения всех числовых показателей.
 - Точность числовых значений.
 - Формат и часовой пояс дат.
-- Полная структура `ExcessFactMedia`.
+- Семантика полей `CertificateStatementSuchMeasurementDate`, `CheckingCertificateDate` и `CheckingValid`.
 - СУБД и окончательные SQL-типы.
+- Фактическая кратность `GroupMeasurements`.
+- Способ интерпретации и хранения `NormWheelBase`.
 
-До проверки XML-примеров эта схема считается предварительной.
+До проверки дополнительных XML-примеров эта схема считается предварительной.
